@@ -1650,28 +1650,47 @@ try_fsync:
     }
 }
 
+/* Write "<prefix><n>\r\n" at 'p' and return the position after it. The NUL
+ * that ll2string() adds lands on the byte the '\r' then overwrites. */
+static inline char *catAppendOnlyLen(char *p, char prefix, size_t n) {
+    *p++ = prefix;
+    p += ll2string(p,LONG_STR_SIZE,n);
+    *p++ = '\r';
+    *p++ = '\n';
+    return p;
+}
+
+/* Append the command to 'dst' in RESP format. The encoded length is computed
+ * first, so 'dst' grows at most once and every argument is copied straight
+ * into its final place. */
 sds catAppendOnlyGenericCommand(sds dst, int argc, robj **argv) {
-    char buf[32];
-    int len, j;
-    robj *o;
+    int j;
 
-    buf[0] = '*';
-    len = 1+ll2string(buf+1,sizeof(buf)-1,argc);
-    buf[len++] = '\r';
-    buf[len++] = '\n';
-    dst = sdscatlen(dst,buf,len);
-
+    /* "*<argc>\r\n", then "$<len>\r\n<arg>\r\n" for every argument. */
+    size_t total = 1+digits10(argc)+2;
     for (j = 0; j < argc; j++) {
-        o = getDecodedObject(argv[j]);
-        buf[0] = '$';
-        len = 1+ll2string(buf+1,sizeof(buf)-1,sdslen(o->ptr));
-        buf[len++] = '\r';
-        buf[len++] = '\n';
-        dst = sdscatlen(dst,buf,len);
-        dst = sdscatlen(dst,o->ptr,sdslen(o->ptr));
-        dst = sdscatlen(dst,"\r\n",2);
-        decrRefCount(o);
+        size_t len = stringObjectLen(argv[j]);
+        total += 1+digits10(len)+2+len+2;
     }
+
+    dst = sdsMakeRoomFor(dst,total);
+    char *start = dst+sdslen(dst), *p = start;
+    p = catAppendOnlyLen(p,'*',argc);
+    for (j = 0; j < argc; j++) {
+        robj *o = argv[j];
+        size_t len = stringObjectLen(o);
+        p = catAppendOnlyLen(p,'$',len);
+        if (sdsEncodedObject(o)) {
+            memcpy(p,o->ptr,len);
+            p += len;
+        } else {
+            p += ll2string(p,len+1,(long)o->ptr);
+        }
+        *p++ = '\r';
+        *p++ = '\n';
+    }
+    serverAssert((size_t)(p-start) == total);
+    sdsIncrLen(dst,total);
     return dst;
 }
 
@@ -1703,7 +1722,14 @@ sds genAofTimestampAnnotationIfNeeded(int force) {
  * argc   - Number of values in argv
  */
 void feedAppendOnlyFile(int dictid, robj **argv, int argc, long long duration) {
-    sds buf = sdsempty();
+    /* The command is encoded straight into the AOF buffer, which is flushed
+     * on disk just before re-entering the event loop, so before the client
+     * gets a positive reply about the operation performed. When the command
+     * is not going to be appended, it is encoded into a scratch string
+     * instead and dropped. */
+    int append = server.aof_state == AOF_ON ||
+        (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF);
+    sds buf = append ? server.aof_buf : sdsempty();
 
     serverAssert(dictid == -1 || (dictid >= 0 && dictid < server.dbnum));
 
@@ -1731,17 +1757,12 @@ void feedAppendOnlyFile(int dictid, robj **argv, int argc, long long duration) {
      * No need for AOF-specific translation. */
     buf = catAppendOnlyGenericCommand(buf,argc,argv);
 
-    /* Append to the AOF buffer. This will be flushed on disk just before
-     * of re-entering the event loop, so before the client will get a
-     * positive reply about the operation performed. */
-    if (server.aof_state == AOF_ON ||
-        (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF))
-    {
-        server.aof_buf = sdscatlen(server.aof_buf, buf, sdslen(buf));
+    if (append) {
+        server.aof_buf = buf;
         server.aof_cmd_duration += duration;
+    } else {
+        sdsfree(buf);
     }
-
-    sdsfree(buf);
 }
 
 /* ----------------------------------------------------------------------------
