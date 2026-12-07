@@ -131,6 +131,12 @@ static inline int shouldShutdownAsap(void) {
     return shutdown_asap;
 }
 
+/* Keep server.masterhost read noinline as race_top so tsan.sup suppresses only
+ * this access and not other reads in serverLogRaw(). */
+__attribute__((noinline)) static int getLogReplicationRole(void) {
+    return server.masterhost ? 'S' : 'M';
+}
+
 /* Low level logging. To use only for very big messages, otherwise
  * serverLog() is to prefer. */
 void serverLogRaw(int level, const char *msg) {
@@ -167,7 +173,7 @@ void serverLogRaw(int level, const char *msg) {
         } else if (pid != server.pid) {
             role_char = 'C'; /* RDB / AOF writing child. */
         } else {
-            role_char = (server.masterhost ? 'S':'M'); /* Slave or Master. */
+            role_char = getLogReplicationRole();
         }
         fprintf(fp,"%d:%c %s %c %s\n",
             (int)getpid(),role_char, buf,c[level],msg);
@@ -8204,6 +8210,15 @@ void loadDataFromDisk(void) {
                      * with masters. */
                     replicationCacheMasterUsingMyself();
                     selectDb(server.cached_master,rsi.repl_stream_db);
+                    /* Our dataset is this history up to this offset, so start with an
+                     * (empty) backlog at it. A replica otherwise gets one only when it
+                     * reaches its master; promoted before that, a peer 0 bytes behind
+                     * (e.g. the old master rejoining us) would be refused "for lack of
+                     * backlog", and the first replica to attach would make
+                     * createReplicationBacklogIfNeeded() mint a new replid and clear the
+                     * ID2: a full sync for every peer. A full sync frees the backlog
+                     * before flushing the data (replicationAttachToNewMaster). */
+                    if (server.repl_backlog == NULL) createReplicationBacklog();
                 } else {
                     /* If this is a master, we can save the replication info
                      * as secondary ID and offset, in order to allow replicas
@@ -8409,6 +8424,7 @@ int zsetTest(int argc, char **argv, int flags);
 int zsetBtreeTest(int argc, char **argv, int flags);
 int vectorTest(int argc, char **argv, int flags);
 int lzfTest(int argc, char **argv, int flags);
+int aeTest(int argc, char **argv, int flags);
 struct redisTest {
     char *name;
     redisTestProc *proc;
@@ -8441,6 +8457,7 @@ struct redisTest {
     {"fastfloat", fastFloatTest},
     {"lzf", lzfTest},
     {"setentry", sEntryTest},
+    {"ae", aeTest},
 };
 redisTestProc *getTestProcByName(const char *name) {
     int numtests = sizeof(redisTests)/sizeof(struct redisTest);
